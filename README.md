@@ -16,6 +16,7 @@
 | [⬛ 10주차](#week10) | 게시판에 페이지 번호·검색·댓글 붙이고, 회원 삭제 시 외래 키 문제 해결 |
 | [⬜ 11주차](#week11) | 모집글 + 포스터 업로드, 세션 신청 바구니, `@Transactional`로 신청 확정 |
 | [🔔 12주차](#week12) | WebSocket + STOMP로 남은 자리 실시간 표시, 커밋 뒤에 보내는 이벤트, 개인 알림 (+ 연습 : 취소 실시간 · 댓글 알림) |
+| [⚡ 13주차](#week13) | 30명 동시 신청 실험, 비관적 잠금(`FOR UPDATE`)으로 정원 지키기, UNIQUE 제약으로 중복 막기 |
 
 <br>
 
@@ -3988,3 +3989,194 @@ public Comment write(Long postId, String content, String username) { // 댓글 �
 - `CommentService.java`(`write()`에 `@Transactional` + 댓글 알림 이벤트 발행) : 연습문제 ② 코드 완료
 - `mvnw compile` 성공 ✅
 - 서버를 켜고 위 확인 표대로 브라우저 테스트하기 ⬜
+
+---
+
+<a id="week13"></a>
+
+# ⚡ 13주차 — 동시성 제어와 선착순 신청
+
+- 강의: 자바웹프로그래밍(2) (강사: 최도현)
+- 이번 주 주제: 30명이 **같은 순간** 신청해도 정원 · 중복이 지켜지게 하기 (비관적 잠금 + UNIQUE 제약)
+
+## 📖 오늘 배운 것
+
+### 1. 오늘의 트렌드 — 선착순 · 동시성
+
+- 티켓팅 · 수강신청 · 한정판은 정해진 시각에 **한꺼번에** 몰린다. 서버(Tomcat)는 요청마다 스레드 하나씩(기본 최대 200개)으로 **동시에** 처리한다.
+- **혼자 누르면 정상, 여럿이 동시에 누르면 고장** → 동시성 버그는 동시에 보내 봐야 보인다.
+- 규모별 도구 : DB 잠금 · DB 제약(오늘, 기본) → 조건부 UPDATE → 분산 잠금(Redis) → 대기열(가상 대기실). 큰 서비스도 맨 안쪽은 결국 DB 잠금 + 제약.
+
+### 2. 실습 순서
+
+| 단계 | 할 일 | 파일 |
+|---|---|---|
+| 0 | 제공 코드(`rush.html`, `rush.js`) · 테스트 SQL | - |
+| 1 | 신청 API + 409 | `EnrollmentApiController`(새로), `ApiExceptionHandler`, `EnrollmentService` |
+| 2 | 30명 동시 신청 → 고장 확인 | - |
+| 3 | 비관적 잠금 (`FOR UPDATE`) | `PostRepository`, `EnrollmentService` |
+| 4 | UNIQUE 제약으로 중복 막기 | `Enrollment`, `EnrollmentService` |
+
+### 3. 신청 API (단계 1)
+
+**`EnrollmentApiController.java` (새로 만듦)**
+```java
+@RestController // [13주차] 단계 1 : 신청 API (Postman · 동시 신청 실험용)
+@RequestMapping("/api/enrollments")
+public class EnrollmentApiController {
+    @Autowired
+    private EnrollmentService enrollmentService;
+
+    @PostMapping // POST /api/enrollments?postIds=3 (여러 개는 3,4) — 7주차 Basic 인증으로 로그인
+    public Map<String, Object> enroll(@RequestParam List<Long> postIds, Principal principal) {
+        int count = enrollmentService.confirm(principal.getName(), postIds); // 11주차 신청 확정 그대로
+        return Map.of("username", principal.getName(), "message", count + "개 모집글 신청이 확정되었습니다.");
+    }
+}
+```
+- 바구니(세션) 없이 번호만 받아 11주차 `confirm()`을 그대로 부른다 → 검사 규칙도 같다.
+
+**`EnrollmentService.java` — `confirm()`의 이미 신청 검사 위에 추가**
+```java
+if (!post.isRecruit()) { // [13주차] 단계 1 : API 는 화면(담기 버튼)을 거치지 않는다 → 서버에서 다시 검사
+    throw new IllegalStateException("모집글이 아닙니다 : " + post.getTitle());
+}
+```
+
+**`ApiExceptionHandler.java` — 409 처리 추가**
+```java
+// [13주차] 단계 1 : 신청 API(EnrollmentApiController)도 추가 — 빠지면 409 대신 500 이 나간다
+@RestControllerAdvice(assignableTypes = { AdminApiController.class, EnrollmentApiController.class })
+public class ApiExceptionHandler {
+    ...
+    @ExceptionHandler(IllegalStateException.class) // [13주차] 단계 1 : 정원 마감 · 이미 신청 → 409 Conflict
+    public ResponseEntity<Map<String, String>> conflict(IllegalStateException e) {
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of("error", e.getMessage()));
+    }
+}
+```
+- ⚠️ 7주차 연습문제에서 `assignableTypes = AdminApiController.class`로 **관리자 API에만** 적용해 두었다. 슬라이드대로 메서드만 추가하면 신청 API에는 적용되지 않아 **409 대신 500**이 나간다. → `EnrollmentApiController`도 목록에 넣었다.
+
+| 상황 | 상태 코드 | 본문 |
+|---|---|---|
+| 신청 성공 | 200 | `{"username":"user01","message":"1개 모집글 신청이 확정되었습니다."}` |
+| 정원 마감 · 이미 신청 · 일반 글 | **409** | `{"error":"정원이 마감되었습니다 : …"}` |
+| 로그인 안 함 · 비밀번호 틀림 | 401 | (7주차) |
+
+### 4. 😱 30명이 동시에 (단계 2) — 경쟁 상태 · 갱신 분실 · 교착 상태
+
+- 신청 코드는 **읽기 → 검사 → 저장**. 두 요청이 "읽기"를 동시에 하면 둘 다 "남은 자리 1"을 보고 통과한다 = **경쟁 상태(Race Condition)**.
+- 둘 다 `0 → 1`로 고쳐서 두 번 더했는데 한 번만 남는다 = **갱신 분실**. → 신청인원은 5인데 실제 신청은 8건.
+- 500의 정체는 **교착 상태(Deadlock)** : 신청 INSERT의 외래 키 검사가 모집글 행에 **읽기 잠금**을 걸고, 인원 UPDATE가 **쓰기 잠금**을 기다리다 서로를 기다린다 → MySQL이 하나를 롤백 (`Deadlock found when trying to get lock`, `CannotAcquireLockException`).
+
+### 5. 잠금 두 가지
+
+| 구분 | 낙관적 잠금 | 비관적 잠금 (오늘) |
+|---|---|---|
+| 생각 | "충돌은 드물 것이다" | "충돌이 잦을 것이다" |
+| JPA 코드 | 엔티티에 `@Version` | `@Lock(PESSIMISTIC_WRITE)` → `SELECT ... FOR UPDATE` |
+| 언제 막나 | 저장할 때 (버전 비교) | 읽을 때 (잠금) |
+| 늦게 온 사람 | 실패 → 재시도 필요 | 기다렸다가 **최신 값**으로 처리 |
+| 어울리는 곳 | 충돌이 드문 곳 (글 수정, 내 정보) | 충돌이 잦은 곳 (**선착순**) |
+
+- 낙관적 잠금으로 선착순을 하면 정원은 지키지만 절반 넘게 500 (교수님 실측) → 선착순에는 비관적 잠금.
+
+### 6. 비관적 잠금 (단계 3)
+
+**`PostRepository.java` (추가, import : `Optional`, `Lock`, `LockModeType`)**
+```java
+// [13주차] 단계 3 : 비관적 잠금 = SELECT ... FOR UPDATE (먼저 잡은 트랜잭션이 끝날 때까지 다른 트랜잭션은 기다린다)
+@Lock(LockModeType.PESSIMISTIC_WRITE)
+@Query("SELECT p FROM Post p WHERE p.id = :id")
+Optional<Post> findByIdForUpdate(@Param("id") Long id);
+```
+
+**`EnrollmentService.java` — `confirm()`에서 모집글 읽는 줄 하나만 바꿈**
+```java
+Post post = postRepository.findByIdForUpdate(postId) // [13주차] 단계 3 : 잠그고 읽는다 (다른 신청은 줄 서서 기다린다)
+        .orElseThrow(() -> new IllegalStateException("삭제된 모집글이 바구니에 있습니다."));
+```
+- 실제 SQL : `select ... from posts p1_0 where p1_0.id=? for update`
+- 앞사람이 **커밋**해야 잠금이 풀리고, 다음 사람은 앞사람이 올린 최신 신청 인원을 읽는다 → "틈"이 사라진다.
+- 잠금의 대가 = 기다림 → 잠근 동안은 짧게, 파일 · 메일은 잠근 채로 하지 않는다(12주차처럼 커밋 뒤에). MySQL은 50초 넘게 기다리면 포기(`innodb_lock_wait_timeout`).
+
+### 7. 그래도 중복 신청 — 스냅숏 읽기
+
+- MySQL 기본 격리 수준 **REPEATABLE READ** : 같은 트랜잭션 안의 보통 SELECT는 **첫 조회 때 찍은 사진**(스냅숏)을 본다.
+- `FOR UPDATE`로 잠근 **모집글만 최신**이고, "이미 신청?" 검사(`existsByMemberAndPost`)는 옛날 사진을 본다 → 같은 사람이 동시에 5번 보내면 5번 다 통과.
+- 이 구멍은 코드가 아니라 **DB 규칙**으로 막는다.
+
+### 8. UNIQUE 제약 (단계 4)
+
+**`Enrollment.java` — `@Table` 줄 변경**
+```java
+@Table(name = "enrollments", uniqueConstraints = // [13주차] 단계 4 : 같은 회원 + 같은 모집글은 한 줄만 (DB 가 막는다)
+        @UniqueConstraint(columnNames = { "member_id", "post_id" }))
+```
+
+**`EnrollmentService.java` — 신청 내역 저장 줄을 감싼다 (import : `DataIntegrityViolationException`)**
+```java
+try {
+    enrollmentRepository.save(enrollment); // ① INSERT 신청 내역
+} catch (DataIntegrityViolationException e) { // [13주차] 단계 4 : UNIQUE 위반 = 같은 신청이 동시에 들어왔다
+    throw new IllegalStateException("이미 신청한 모집글입니다 : " + post.getTitle());
+}
+```
+- 그대로 두면 500 → `IllegalStateException`으로 바꿔 던지면 롤백 + API 409 + 바구니 화면 빨간 안내.
+- ⚠️ 중복 줄이 남은 채 재시작하면 제약 추가가 **오류 없이 조용히 실패**한다 → 반드시 **초기화 먼저**, 재시작 후 제약이 생겼는지 확인.
+
+| 지킬 것 | 지키는 장치 | 주차 |
+|---|---|---|
+| 여러 개는 전부 or 전무 | `@Transactional` | 11 |
+| 화면엔 확정된 사실만 | `@TransactionalEventListener` | 12 |
+| 정원 (동시에 와도) | `FOR UPDATE` | 13 |
+| 중복 (동시에 와도) | UNIQUE 제약 | 13 |
+
+- 서버가 여러 대여도 DB 하나를 함께 쓰면 `FOR UPDATE` · UNIQUE는 동작한다. 자바 `synchronized`는 서버 한 대 안에서만 줄을 세워서 ✘.
+
+## ✅ 실행 결과 (단계별로 직접 실험)
+
+- 제공 코드 폴더(`rush.html`, `rush.js`, `13주차_동시성테스트.sql`)가 이 PC에 없어서, 같은 일을 하는 테스트를 직접 만들었다.
+  - 테스트 데이터 : 회원 `user01 ~ user30`(비밀번호 1234), 모집글 D(정원 1) · E(정원 5) · 일반 글
+  - 동시 요청 : Python 스레드 30개가 `Barrier`로 **같은 순간** 출발해 `POST /api/enrollments`를 Basic 인증으로 보냄 (rush.html의 "동시에 보내기"와 같은 역할)
+  - 확인 쿼리 : 정원 · 신청인원(`applied_count`) · 실제 신청(`enrollments` 건수) · 중복
+
+**단계 1 (curl로 Postman 대신)**
+
+| # | 요청 | 계정 | 결과 |
+|---|---|---|---|
+| 1 | E | user01 | 200 "1개 모집글 신청이 확정되었습니다." ✅ |
+| 2 | 같은 요청 한 번 더 | user01 | 409 "이미 신청한 모집글입니다 : …E…" ✅ |
+| 3 | D | user01 | 200 (D 마감) ✅ |
+| 4 | D | user02 | 409 "정원이 마감되었습니다 : …D…" ✅ |
+| 5 | 일반 글 | user02 | 409 "모집글이 아닙니다 : …" ✅ |
+| 6 | E | 인증 없음 | 401 ✅ |
+
+**단계 2 → 3 → 4 (같은 실험을 단계마다 반복)**
+
+| 실험 | 단계 2 (잠금 없음) | 단계 3 (FOR UPDATE) | 단계 4 (+ UNIQUE) |
+|---|---|---|---|
+| E(정원 5)에 30명 : 성공 / 409 / 500 | 😱 **8** / 1 / **21** | 5 / 25 / 0 | 5 / 25 / 0 |
+| E 신청인원 · 실제 신청 | 😱 5 · **8** | 5 · 5 | 5 · 5 |
+| D(정원 1)에 30명 : 성공 / 409 / 500 | 1 / 29 / 0 (이번엔 운 좋게 정상) | 1 / 29 / 0 | 1 / 29 / 0 |
+| user01 혼자 5번 : 성공 / 409 | 😱 3 / 2 (중복 2) | 😱 **5 / 0 (중복 4)** | **1 / 4 "이미 신청"** (중복 0) |
+
+- 단계 2 터미널 : `Deadlock found when trying to get lock` 경고가 여러 번 찍혔다 (500의 정체).
+- 단계 3 터미널 : `select ... from posts ... for update` 확인.
+- 단계 4 재시작 로그 : `alter table enrollments add constraint UK... unique (member_id, post_id)`, `SHOW INDEX`로 두 칸(member_id, post_id) 확인. 중복 요청 때 `Duplicate entry '…' for key 'enrollments.UK…'` 4번.
+- 정원은 **잠금**이, 중복은 **UNIQUE**가 지킨다 — 슬라이드 결과와 같다.
+- 실험이 끝나고 테스트 모집글 · 신청 내역은 지웠다. (회원 user01 ~ user30, admin 은 남김)
+
+### 🔧 하다가 막혔던 것
+
+- 7주차 연습에서 `ApiExceptionHandler`를 `AdminApiController` 전용으로 만들어 둔 것을 잊으면, 409 핸들러를 추가해도 신청 API는 500이 나온다. (슬라이드 "409 대신 500" 오류와 같은 증상)
+- 실험마다 초기화 SQL을 돌렸는데, MySQL 명령줄에서 문자셋(`--default-character-set=utf8mb4`)을 빠뜨리니 `LIKE '[13주차]%'` 한글 조건이 안 맞아 **초기화가 0줄**로 끝났다. → 이전 신청이 남아 D가 처음부터 마감이라 30명 모두 409가 나왔다. 문자셋을 넣고 다시 했다.
+
+### 상태
+
+- `EnrollmentApiController.java`(새로), `ApiExceptionHandler.java`(409 + 적용 대상 추가), `EnrollmentService.java`(모집글 검사) : 단계 1 완료 ✅
+- `PostRepository.java`(`findByIdForUpdate`), `EnrollmentService.java`(잠그고 읽기) : 단계 3 완료 ✅
+- `Enrollment.java`(`@UniqueConstraint`), `EnrollmentService.java`(`DataIntegrityViolationException` → 409) : 단계 4 완료 ✅
+- 위 표의 실험 전부 슬라이드와 같은 결과 확인 ✅
+- 제공 `rush.html` · `rush.js`를 `static/`에 복사하기 ⬜ (제공 코드 폴더가 이 PC에 없음)
+- 13주차 연습문제 (잠그는 순서 · TreeSet) ⬜
