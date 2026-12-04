@@ -3,6 +3,7 @@ package com.example.demo.model.service;
 import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.List;
+import java.util.TreeSet;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -46,7 +47,9 @@ public class EnrollmentService {
         }
         Member member = memberRepository.findByUsername(username)
                 .orElseThrow(() -> new IllegalStateException("회원이 존재하지 않습니다."));
-        for (Long postId : postIds) {
+        // [13주차 연습문제] 잠그는 순서 : 요청이 F,G 든 G,F 든 항상 번호 작은 것부터 잠근다 (TreeSet = 번호 순 정렬)
+        // 모두 같은 순서로 잠그면 "서로의 열쇠를 기다리는" 교착 상태가 생기지 않는다 → 줄만 선다
+        for (Long postId : new TreeSet<>(postIds)) {
             Post post = postRepository.findByIdForUpdate(postId) // [13주차] 단계 3 : 잠그고 읽는다 (다른 신청은 줄 서서 기다린다)
                     .orElseThrow(() -> new IllegalStateException("삭제된 모집글이 바구니에 있습니다."));
             if (!post.isRecruit()) { // [13주차] 단계 1 : API 는 화면(담기 버튼)을 거치지 않는다 → 서버에서 다시 검사
