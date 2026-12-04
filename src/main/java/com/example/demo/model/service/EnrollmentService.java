@@ -6,7 +6,6 @@ import java.util.List;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -88,6 +87,15 @@ public class EnrollmentService {
         Post post = enrollment.getPost();
         post.setAppliedCount(post.getAppliedCount() - 1); // save() 없음 → 변경 감지로 커밋 때 UPDATE
         enrollmentRepository.delete(enrollment); // DELETE 신청 내역
+
+        // [12주차 연습문제 ①] 취소도 실시간 : 이벤트만 던진다 (cancel() 은 이미 @Transactional → 커밋 뒤에 전송)
+        eventPublisher.publishEvent(SeatMessage.from(post)); // 남은 자리가 다시 늘어난다 (마감 → 모집 중)
+        String writer = post.getAuthor().getUsername();
+        if (!writer.equals(username)) { // 모집글 쓴 사람에게 취소 알림 (내 글의 내 신청이면 생략)
+            eventPublisher.publishEvent(new Notification(writer,
+                    enrollment.getMember().getName() + "님이 '" + post.getTitle() + "' 신청을 취소했습니다.",
+                    post.getId()));
+        }
         return post.getTitle();
     }
 }

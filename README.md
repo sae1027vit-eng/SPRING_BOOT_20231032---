@@ -15,7 +15,7 @@
 | [🟫 9주차](#week9) | 게시판 CRUD 만들고, 본인 글만 수정·삭제하게 막기 |
 | [⬛ 10주차](#week10) | 게시판에 페이지 번호·검색·댓글 붙이고, 회원 삭제 시 외래 키 문제 해결 |
 | [⬜ 11주차](#week11) | 모집글 + 포스터 업로드, 세션 신청 바구니, `@Transactional`로 신청 확정 |
-| [🔔 12주차](#week12) | WebSocket + STOMP로 남은 자리 실시간 표시, 커밋 뒤에 보내는 이벤트, 개인 알림 |
+| [🔔 12주차](#week12) | WebSocket + STOMP로 남은 자리 실시간 표시, 커밋 뒤에 보내는 이벤트, 개인 알림 (+ 연습 : 취소 실시간 · 댓글 알림) |
 
 <br>
 
@@ -3906,3 +3906,85 @@ if (!writer.equals(username)) { // [12주차] 단계 4 : 모집글 쓴 사람에
 - 제공 코드(`stomp.umd.min.js`, `realtime.js`, `board/list` · `detail`, `cart.html`, `board.css`) 복사 완료
 - `mvnw clean compile` 성공 ✅
 - 서버를 켜고 두세 개 브라우저로 위 테스트 표 확인하기 ⬜
+
+## ✏️ 실습 (12주차 연습문제 : 신청기 개선하기 — 신청 취소도 실시간 & 댓글 알림)
+
+### 문제는 이랬다
+
+1. 취소 실시간 : 11주차 연습 ① 신청 취소를 하면
+   - 남은 자리가 **다시 늘어난다** (열어 둔 화면에서 새로고침 없이)
+   - 모집글 쓴 사람에게 "OO님이 '…' 신청을 취소했습니다."
+   - 힌트 : `cancel()`은 이미 `@Transactional` → **이벤트 두 줄만**
+2. 댓글 알림 : 내 글에 댓글이 달리면
+   - 글쓴이에게 "OO님이 '…' 에 댓글을 남겼습니다." (내 글에 내 댓글은 알림 없음)
+   - 함정 : 10주차 `CommentService.write()`에는 **`@Transactional`이 없다** → 트랜잭션이 없으면 `@TransactionalEventListener`는 **실행되지 않는다**
+
+### 이렇게 만들었다
+
+**① 취소 실시간 — `EnrollmentService.java` (`cancel()`의 `delete()` 다음에 추가)**
+```java
+// [12주차 연습문제 ①] 취소도 실시간 : 이벤트만 던진다 (cancel() 은 이미 @Transactional → 커밋 뒤에 전송)
+eventPublisher.publishEvent(SeatMessage.from(post)); // 남은 자리가 다시 늘어난다 (마감 → 모집 중)
+String writer = post.getAuthor().getUsername();
+if (!writer.equals(username)) { // 모집글 쓴 사람에게 취소 알림 (내 글의 내 신청이면 생략)
+    eventPublisher.publishEvent(new Notification(writer,
+            enrollment.getMember().getName() + "님이 '" + post.getTitle() + "' 신청을 취소했습니다.",
+            post.getId()));
+}
+```
+- `SeatMessage.from(post)`는 방금 `- 1` 한 신청 인원으로 만들어진다 → 화면의 남은 자리가 바로 1 늘고, 마감이었으면 "모집 중"으로 바뀐다.
+- `RealtimeNotifier`(단계 3 · 4)는 **고치지 않았다**. 매개변수 타입(`SeatMessage`, `Notification`)이 같으니 신청 확정 때와 같은 리스너가 그대로 받는다.
+- 취소도 이벤트라서, 취소가 롤백되면(예 : 남의 신청 → 403) 메시지도 나가지 않는다.
+- 단계 3에서 지우기로 한 `SimpMessagingTemplate` import가 남아 있어서 같이 지웠다.
+
+**② 댓글 알림 — `CommentService.java` (`write()` 수정, `ApplicationEventPublisher` 필드 추가)**
+```java
+@Autowired // [12주차 연습문제 ②] 댓글 알림 이벤트 발행
+private ApplicationEventPublisher eventPublisher;
+
+// [12주차 연습문제 ②] @Transactional 이 있어야 @TransactionalEventListener 가 실행된다 (없으면 알림이 안 간다)
+@Transactional
+public Comment write(Long postId, String content, String username) { // 댓글 쓰기
+    ... // (검사 · 글 찾기 · 작성자 찾기는 10주차 그대로)
+    Comment saved = commentRepository.save(comment); // INSERT
+
+    // [12주차 연습문제 ②] 글쓴이에게 댓글 알림 (내 글에 내 댓글이면 생략) → 커밋 뒤에 RealtimeNotifier 가 보낸다
+    String writer = post.getAuthor().getUsername();
+    if (!writer.equals(username)) {
+        eventPublisher.publishEvent(new Notification(writer,
+                author.getName() + "님이 '" + post.getTitle() + "' 에 댓글을 남겼습니다.", post.getId()));
+    }
+    return saved;
+}
+```
+- import 추가 : `ApplicationEventPublisher`, `Transactional`, `dto.Notification`
+- 빈 댓글 · 500자 초과는 `IllegalArgumentException`(`RuntimeException`) → 롤백 → 알림도 안 나간다. 컨트롤러의 `?commentError` 처리는 그대로 동작한다.
+
+| 구분 | 신청 확정 (단계 4) | 신청 취소 (연습 ①) | 댓글 (연습 ②) |
+|---|---|---|---|
+| `@Transactional` | 11주차에 있음 | 11주차 연습에 있음 | **새로 붙임** (없으면 알림 안 감) |
+| 남은 자리 (`SeatMessage`) | `- 1` | **`+ 1`** | - |
+| 개인 알림 (`Notification`) | "…에 신청했습니다. (1/5)" | "…신청을 취소했습니다." | "…에 댓글을 남겼습니다." |
+| 본인이면 | 생략 | 생략 | 생략 |
+
+### 확인하는 방법
+
+| # | 하는 일 | 기대 결과 |
+|---|---|---|
+| ①-1 | 마감된 C 를 student3 이 취소 | 열어 둔 C 상세 : **마감 → 모집 중**, 남은 자리 1 |
+| ①-2 | 같은 때 admin 화면 | "김학생님이 '…C…' 신청을 취소했습니다." |
+| ②-1 | student1 이 admin 의 글에 댓글 | admin 화면에 댓글 알림 |
+| ②-2 | admin 이 자기 글에 댓글 | 알림 없음 |
+| ②-3 | `@Transactional`을 빼고 ②-1 | 알림 **안 옴** (함정 확인) → 확인 후 다시 붙이기 |
+
+### 🔧 하다가 막혔던 것
+
+- 포맷 후 다른 PC에서 이어서 하느라, 로컬 저장소가 9주차에 멈춰 있었다. → `git fetch`로 원격을 확인하고 `git pull --ff-only`로 12주차까지 받은 뒤 작업했다. (로컬 변경이 없어서 fast-forward)
+- MySQL도 포맷으로 사라져서 새로 설치하고 `spring` DB를 다시 만들었다. 테이블은 `ddl-auto=update`로 자동 생성되지만 **회원 · 글 데이터는 비어 있다** → 테스트 전에 계정과 모집글을 다시 만들어야 한다.
+
+### 상태
+
+- `EnrollmentService.java`(`cancel()`에 `SeatMessage` · `Notification` 이벤트 발행) : 연습문제 ① 코드 완료
+- `CommentService.java`(`write()`에 `@Transactional` + 댓글 알림 이벤트 발행) : 연습문제 ② 코드 완료
+- `mvnw compile` 성공 ✅
+- 서버를 켜고 위 확인 표대로 브라우저 테스트하기 ⬜
